@@ -1,13 +1,14 @@
-import logging
 from urllib.parse import urlsplit
 
 import requests
 
 from os_download.http import get_session
+from os_download.logging import get_logger
 
 ISO_EXTS = (".iso", ".iso.bz2", ".iso.gz")
 
-logger = logging.getLogger("os_finder")
+
+logger = get_logger("os_finder")
 
 
 class BaseOSFinder:

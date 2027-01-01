@@ -14,7 +14,6 @@ Anything else - no signature published, gpg missing, keys unobtainable - is repo
 UNAVAILABLE and leaves the caller with a hash-only check, unless --require-signature.
 """
 
-import logging
 import shutil
 import subprocess
 import tempfile
@@ -25,7 +24,9 @@ from pathlib import Path
 
 import requests
 
-logger = logging.getLogger("os_download")
+from os_download.logging import get_logger
+
+logger = get_logger("os_download")
 
 KEYRING_DIR = Path.home() / ".local" / "share" / "os-download" / "gnupg"
 KEYSERVERS = ("hkps://keyserver.ubuntu.com", "hkps://keys.openpgp.org")

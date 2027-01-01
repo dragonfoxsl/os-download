@@ -1,4 +1,3 @@
-import logging
 import os
 import shutil
 import subprocess
@@ -6,8 +5,11 @@ from pathlib import Path
 
 from rich.console import Console
 
+from os_download.logging import get_logger
+
 console = Console()
-logger = logging.getLogger("os_download")
+
+logger = get_logger("os_download")
 MIDO_DIR = Path.home() / ".local" / "share" / "mido"
 MIDO_REPO = "https://github.com/ElliotKillick/Mido"
 

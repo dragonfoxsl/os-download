@@ -6,8 +6,8 @@ regardless of whether the bytes happen to match.
 """
 
 import json
-import logging
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from enum import Enum
@@ -20,10 +20,12 @@ from os_download.downloader.signatures import (
     SignatureStatus,
     verify_checksum_file,
 )
+from os_download.logging import get_logger
 
-logger = logging.getLogger("os_download")
+logger = get_logger("os_download")
 
 MARKER_SUFFIX = ".verified"
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class VerifyStatus(Enum):
@@ -62,16 +64,20 @@ def _fingerprint(filepath: Path) -> dict[str, int]:
 
 def read_marker(filepath: Path) -> dict | None:
     """A record of a previous successful verification, if the file is untouched since."""
-    marker = marker_path(filepath)
-    if not marker.exists():
-        return None
     try:
-        record = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        record = json.loads(marker_path(filepath).read_text(encoding="utf-8"))
+        current = _fingerprint(filepath)
+    except (OSError, ValueError, RecursionError):
         return None
 
-    current = _fingerprint(filepath)
-    if record.get("size") != current["size"] or record.get("mtime_ns") != current["mtime_ns"]:
+    if not isinstance(record, dict):
+        return None
+    digest = record.get("sha256")
+    if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+        return None
+    if type(record.get("trusted")) is not bool or not isinstance(record.get("source_url"), str):
+        return None
+    if any(type(record.get(key)) is not int or record[key] != value for key, value in current.items()):
         return None
     return record
 

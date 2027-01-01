@@ -1,13 +1,16 @@
 import gzip
+import io
 import threading
 import time
 from pathlib import Path
 
 import pytest
+from requests import Response
 from rich.console import Console
 from rich.progress import Progress
 
 from os_download.downloader.manager import DownloadManager
+from os_download.downloader.resume import ResumeIdentity, remember_resume
 from os_download.downloader.ui import SessionDashboard, SessionState
 from os_download.downloader.verification import VerifyReport, VerifyStatus
 
@@ -123,6 +126,18 @@ def test_post_download_accepts_an_unsigned_checksum_by_default_but_not_under_req
     assert iso.exists()
 
 
+RANGE_ETAG = '"fixture"'
+
+
+def range_head(url: str, size: int) -> Response:
+    response = Response()
+    response.url = url
+    response.status_code = 200
+    response.headers.update({"ETag": RANGE_ETAG, "Content-Length": str(size)})
+    response.raw = io.BytesIO()
+    return response
+
+
 def test_download_file_treats_416_resume_as_complete_when_local_size_matches_server(
     tmp_path: Path, monkeypatch
 ):
@@ -130,20 +145,23 @@ def test_download_file_treats_416_resume_as_complete_when_local_size_matches_ser
     filepath = tmp_path / "image.iso.gz"
     filepath.write_bytes(gzip.compress(b"iso"))
     archive_size = filepath.stat().st_size
+    url = "https://example.test/image.iso.gz"
+    with range_head(url, archive_size) as response:
+        remember_resume(filepath, ResumeIdentity.from_response(url, response))
     calls = []
 
     class Response416:
         status_code = 416
         headers = {}
 
+        def __init__(self, url):
+            self.url = url
+
         def close(self):
             return None
 
         def raise_for_status(self):
             raise AssertionError("416 resume path should not raise for a complete file")
-
-    class HeadResponse:
-        headers = {"content-length": str(archive_size)}
 
     class Session:
         def __init__(self):
@@ -152,11 +170,11 @@ def test_download_file_treats_416_resume_as_complete_when_local_size_matches_ser
 
         def get(self, url, headers=None, stream=True, timeout=30):
             self.get_calls.append((url, headers, stream, timeout))
-            return Response416()
+            return Response416(url)
 
         def head(self, url, timeout=30, allow_redirects=True):
             self.head_calls.append((url, timeout, allow_redirects))
-            return HeadResponse()
+            return range_head(url, archive_size)
 
     monkeypatch.setattr(manager, "session", Session())
 
@@ -184,7 +202,7 @@ def test_download_file_treats_416_resume_as_complete_when_local_size_matches_ser
     assert manager.session.get_calls == [
         (
             "https://example.test/image.iso.gz",
-            {"Range": f"bytes={archive_size}-"},
+            {"Range": f"bytes={archive_size}-", "If-Range": RANGE_ETAG},
             True,
             30,
         )
@@ -209,10 +227,16 @@ def test_download_file_restarts_from_scratch_after_416_when_local_size_mismatche
     manager = DownloadManager(download_dir=str(tmp_path), backend="python")
     filepath = tmp_path / "image.iso"
     filepath.write_bytes(local_bytes)
+    url = "https://example.test/image.iso"
+    with range_head(url, 5) as response:
+        remember_resume(filepath, ResumeIdentity.from_response(url, response))
 
     class Response416:
         status_code = 416
         headers = {}
+
+        def __init__(self, url):
+            self.url = url
 
         def close(self):
             return None
@@ -233,14 +257,11 @@ def test_download_file_restarts_from_scratch_after_416_when_local_size_mismatche
         def iter_content(self, chunk_size=8192):
             yield b"abcde"
 
-    class HeadResponse:
-        headers = {"content-length": "5"}
-
     class Session:
         def __init__(self):
             self.get_calls = []
             self.head_calls = []
-            self._responses = [Response416(), Response200()]
+            self._responses = [Response416(url), Response200()]
 
         def get(self, url, headers=None, stream=True, timeout=30):
             self.get_calls.append((url, headers, stream, timeout))
@@ -248,7 +269,7 @@ def test_download_file_restarts_from_scratch_after_416_when_local_size_mismatche
 
         def head(self, url, timeout=30, allow_redirects=True):
             self.head_calls.append((url, timeout, allow_redirects))
-            return HeadResponse()
+            return range_head(url, 5)
 
     monkeypatch.setattr(manager, "session", Session())
     monkeypatch.setattr(manager, "_post_download", lambda *args, **kwargs: True)
@@ -257,7 +278,7 @@ def test_download_file_restarts_from_scratch_after_416_when_local_size_mismatche
     assert manager.session.get_calls == [
         (
             "https://example.test/image.iso",
-            {"Range": f"bytes={len(local_bytes)}-"},
+            {"Range": f"bytes={len(local_bytes)}-", "If-Range": RANGE_ETAG},
             True,
             30,
         ),

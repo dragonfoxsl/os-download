@@ -182,7 +182,7 @@ os-download --connections 16
 # Force the built-in backend even if aria2c is installed
 os-download --backend python
 
-# Give up sooner on a flaky link (each retry resumes)
+# Give up sooner on a flaky link
 os-download --retries 1
 
 # Download to a specific directory
@@ -195,14 +195,27 @@ os-download --url "https://example.com/file.iso"
 os-download --no-decompress
 ```
 
-Interrupted downloads resume where they left off — re-run the same command. A dropped connection is retried automatically without failing the file. `--no-resume` removes both ordinary and aria2 partial state before the first attempt. `--output` accepts a filename only; use `--dir` to choose its directory. Batch downloads stop before transfer when multiple URLs resolve to the same filename.
+Re-run the same command to resume an interrupted download. Keep the `<name>.resume` file
+alongside the partial image and, for aria2, keep the `.aria2` file too. Downloads resume
+when the server supplies a matching strong ETag for the same URL. Older partials,
+downloads from a changed mirror or file, and downloads without a strong ETag start
+from byte zero. The curl fallback always starts from byte zero. aria2 uses one
+connection when it cannot validate the file with an ETag.
+
+A dropped connection is retried automatically. `--no-resume` clears the partial file
+and its resume metadata before the first attempt. `--output` accepts a filename only.
+Use `--dir` to choose its directory. Batch downloads stop before transfer if outputs
+or their sidecar files would collide.
+
+Finder and downloader logs keep HTTP hosts and paths for diagnostics and omit URL
+credentials, query strings, and fragments.
 
 ### Keyboard shortcuts (download dashboard)
 
 | Key | Action |
 |---|---|
-| `q` | Quit cleanly — partial files are saved and can be resumed |
-| `Ctrl+C` | Interrupt — same as `q`, partial files resume automatically |
+| `q` | Quit cleanly and keep partial downloads |
+| `Ctrl+C` | Interrupt and keep partial downloads |
 
 ---
 
@@ -217,8 +230,8 @@ When downloading multiple files, os-download shows a live dashboard:
 On completion the dashboard transitions to a summary panel showing files downloaded, total data, time taken, and any failures. If downloads fail you are prompted to retry them; the retry runs only the failed files.
 
 At startup, if an existing file is detected you are prompted to resume or start from scratch.
-The server's byte range is validated before anything is appended; a malformed resume response
-is discarded and restarted safely.
+The Python backend checks the ETag, the final URL, and the returned byte range before
+appending to a partial file.
 
 ### Screenshots
 
@@ -257,7 +270,8 @@ Every download is verified by default. Two things are checked, in this order:
 A file that fails verification is renamed to `<name>.corrupt` rather than left in place, so a
 later resume cannot append to bad bytes. Authentically verified files record a `.verified`
 marker bound to the requested source URL, so a multi-gigabyte ISO is not re-hashed on every
-run and a different source cannot inherit another source's trust. Unsigned hash-only results
+run and a different source cannot inherit another source's trust. Malformed markers are
+ignored and the file is verified again. Unsigned hash-only results
 are always checked again and never satisfy `--require-signature` through the cache.
 
 Signature verification needs `gpg` on `PATH`; without it, verification falls back to
@@ -289,7 +303,7 @@ hash-only and says so.
 | `--parallel` | `1` | Simultaneous downloads |
 | `--backend` | `auto` | `auto` / `aria2` / `python`. `auto` uses aria2c for multi-connection downloads when installed |
 | `--connections` | `8` | Connections per file when using aria2c |
-| `--retries` | `3` | Attempts per file before giving up; a retry resumes |
+| `--retries` | `3` | Attempts per file before giving up |
 | `--no-verify` | off | Skip checksum + signature verification (verification is on by default) |
 | `--require-signature` | off | Fail unless the checksum file is signed by a pinned distribution key |
 | `--no-decompress` | off | Keep `.bz2` / `.gz` files compressed |

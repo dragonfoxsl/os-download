@@ -10,7 +10,6 @@ resume path in manager.py - a partially written segmented file has holes, and ap
 it from its current length would silently produce a corrupt image.
 """
 
-import logging
 import shutil
 import subprocess
 import threading
@@ -20,8 +19,9 @@ from pathlib import Path
 from rich.progress import Progress, TaskID
 
 from os_download.http import USER_AGENT
+from os_download.logging import get_logger
 
-logger = logging.getLogger("os_download")
+logger = get_logger("os_download")
 
 CONTROL_SUFFIX = ".aria2"
 
@@ -42,16 +42,21 @@ def download_with_aria2(
     progress: Progress | None,
     task_id: TaskID | None,
     stop_event: threading.Event | None,
+    *,
+    etag: str | None = None,
 ) -> bool:
     if not aria2_available():
         return False
 
+    # Without an ETag, a retry or a segmented request could fetch a different version.
+    if etag is None:
+        connections = 1
     cmd = [
         "aria2c",
         f"--max-connection-per-server={connections}",
         f"--split={connections}",
         "--min-split-size=1M",
-        "--continue=true",
+        f"--continue={str(etag is not None).lower()}",
         # Preallocation would jump the file to full size immediately, and progress here is
         # measured by watching the file grow.
         "--file-allocation=none",
@@ -60,13 +65,13 @@ def download_with_aria2(
         "--summary-interval=0",
         "--console-log-level=warn",
         f"--user-agent={USER_AGENT}",
-        "--dir",
-        str(filepath.parent),
-        "--out",
-        filepath.name,
-        "--",
-        url,
+        "--header=Accept-Encoding: identity",
     ]
+    if etag is None:
+        cmd.append("--max-tries=1")
+    else:
+        cmd.append(f"--header=If-Match: {etag}")
+    cmd.extend(["--dir", str(filepath.parent), "--out", filepath.name, "--", url])
 
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -84,7 +89,7 @@ def download_with_aria2(
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-            logger.info("ARIA2 STOPPED  %s  (partial, resumable)", filepath.name)
+            logger.info("ARIA2 STOPPED  %s  (partial kept)", filepath.name)
             return False
         last_size = _advance(progress, task_id, filepath, last_size)
         time.sleep(0.2)

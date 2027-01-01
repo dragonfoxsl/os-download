@@ -1,5 +1,4 @@
 import hashlib
-import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,7 +6,9 @@ from urllib.parse import unquote, urlsplit
 
 import requests
 
-logger = logging.getLogger("os_download")
+from os_download.logging import get_logger
+
+logger = get_logger("os_download")
 
 
 @dataclass(frozen=True)
