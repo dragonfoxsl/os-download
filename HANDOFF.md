@@ -32,6 +32,25 @@ Verified locally on Python 3.10 and 3.13: Ruff passed; each interpreter passed 1
 
 Follow-up verification: Python 3.10 and 3.13 each passed 111 tests with 2 optional-backend skips; Ruff, package builds, and the pnpm audit passed.
 
+The download integrity fixes redact URL credentials, query strings, and fragments in finder
+and downloader logs. A partial download can only resume with saved metadata for the same
+source, mirror, and strong ETag. Curl restarts from byte zero. Malformed verification
+markers are treated as cache misses.
+
+Regression tests were written and run before the fixes. The final suite passed 127 tests
+on Python 3.10, 3.11, and 3.13 using locally available dependencies. Each run skipped two
+integration tests because aria2c was unavailable. Ruff, both CLI smoke checks, the lockfile
+check, the dependency compatibility check, and the source and wheel builds passed. The
+project does not configure a type checker. The Python dependency audit reported four
+existing advisories in the unchanged lockfile: PYSEC-2026-4320 for certifi and
+PYSEC-2026-4175, PYSEC-2026-4176, and PYSEC-2026-4177 for urllib3.
+
+The lockfile updates certifi to `2026.11.20` and urllib3 to `2.8.1`. The four advisories
+above are resolved, and `uv audit --locked` reported no known vulnerabilities or adverse
+project statuses across 18 packages. Fresh locked environments on Python 3.10, 3.11, and
+3.13 each passed 127 tests, Ruff, and both CLI smoke checks, with two tests skipped per
+interpreter because aria2c was unavailable. The wheel and source distribution built.
+
 ## Durable Notes
 
 - Follow `AGENTS.md`; keep user-facing setup and release instructions in `README.md`.

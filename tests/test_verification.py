@@ -1,5 +1,8 @@
+import json
 import os
 from pathlib import Path
+
+import pytest
 
 from os_download.downloader import verification
 from os_download.downloader.checksums import ChecksumSource
@@ -120,3 +123,18 @@ def test_marker_write_replaces_a_symlink_without_following_it(tmp_path: Path):
     assert target.read_text(encoding="utf-8") == "keep"
     assert marker.is_file()
     assert not marker.is_symlink()
+
+
+@pytest.mark.parametrize("malformed", [None, [], {"sha256": "invalid"}, {"mtime_ns": "invalid"}])
+def test_malformed_cache_is_reverified(tmp_path: Path, monkeypatch, malformed):
+    iso = tmp_path / "image.iso"
+    iso.write_bytes(b"payload")
+    resolved = stub_network(monkeypatch, b"payload", SignatureStatus.VALID)
+    assert verify_download(None, iso, URL).status is VerifyStatus.VERIFIED
+    marker = marker_path(iso)
+    original = json.loads(marker.read_text(encoding="utf-8"))
+    bad_record = original | malformed if isinstance(malformed, dict) else malformed
+    marker.write_text(json.dumps(bad_record), encoding="utf-8")
+
+    assert verify_download(None, iso, URL).status is VerifyStatus.VERIFIED
+    assert resolved == ["image.iso", "image.iso"]

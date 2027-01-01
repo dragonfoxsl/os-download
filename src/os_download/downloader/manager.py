@@ -1,4 +1,3 @@
-import logging
 import re
 import threading
 import time
@@ -32,6 +31,13 @@ from os_download.downloader.compression import decompress_file
 from os_download.downloader.curl import download_with_curl
 from os_download.downloader.mido import download_with_mido
 from os_download.downloader.paths import filename_from_url
+from os_download.downloader.resume import (
+    ResumeIdentity,
+    clear_resume,
+    read_resume,
+    remember_resume,
+    resume_path,
+)
 from os_download.downloader.ui import SessionDashboard, SessionState, keyboard_listener
 from os_download.downloader.verification import (
     VerifyStatus,
@@ -39,11 +45,12 @@ from os_download.downloader.verification import (
     verify_download,
 )
 from os_download.http import get_session
+from os_download.logging import get_logger, redact_urls
 
 console = Console()
-logger = logging.getLogger("os_download")
+logger = get_logger("os_download")
 
-_CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+|\*)$")
+_CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 
 
 def _resume_body_size(headers: Mapping[str, str], expected_start: int) -> int | None:
@@ -54,7 +61,7 @@ def _resume_body_size(headers: Mapping[str, str], expected_start: int) -> int | 
     start, end = int(match.group(1)), int(match.group(2))
     if start != expected_start or end < start:
         return None
-    if match.group(3) != "*" and int(match.group(3)) <= end:
+    if end + 1 != int(match.group(3)):
         return None
 
     expected_size = end - start + 1
@@ -140,6 +147,7 @@ class DownloadManager:
                     filepath.with_name(filepath.name + CONTROL_SUFFIX),
                     filepath.with_name(filepath.name + ".verified"),
                     filepath.with_name(filepath.name + ".corrupt"),
+                    resume_path(filepath),
                 }
             )
         return reserved
@@ -147,20 +155,10 @@ class DownloadManager:
     def _download_with_mido(self, variant: str) -> bool:
         return download_with_mido(variant, self.download_dir)
 
-    def _download_with_curl(
-        self,
-        url: str,
-        filepath: Path,
-        resume_pos: int,
-        progress: Progress | None,
-        task_id: TaskID | None,
-        stop_event: threading.Event | None,
-    ) -> bool:
-        return download_with_curl(url, filepath, resume_pos, progress, task_id, stop_event)
-
     def _discard_partial(self, filepath: Path) -> bool:
         removed = True
-        for path in (filepath, filepath.with_name(filepath.name + CONTROL_SUFFIX)):
+        control = filepath.with_name(filepath.name + CONTROL_SUFFIX)
+        for path in (resume_path(filepath), filepath, control):
             try:
                 path.unlink(missing_ok=True)
             except OSError as exc:
@@ -176,6 +174,7 @@ class DownloadManager:
         except OSError as exc:
             logger.error("QUARANTINE FAILED  %s  -  %s", filepath.name, exc)
             return None
+        clear_resume(filepath)
         logger.error("QUARANTINED  %s  ->  %s", filepath.name, corrupt.name)
         return corrupt
 
@@ -187,7 +186,9 @@ class DownloadManager:
 
         if decompress and filepath.suffix.lower() in (".bz2", ".gz"):
             clear_marker(filepath)
-            filepath = self.decompress(filepath, verbose=own_progress)
+            archive = filepath
+            filepath = self.decompress(archive, verbose=own_progress)
+            clear_resume(archive)
 
         logger.info("DONE   %s", filepath.name)
         return True
@@ -323,6 +324,20 @@ class DownloadManager:
 
         return False
 
+    def _probe_remote(
+        self, url: str, *, segmented: bool = False
+    ) -> tuple[ResumeIdentity | None, str | None]:
+        try:
+            with self.session.head(url, timeout=30, allow_redirects=True) as response:
+                if response.status_code == 200:
+                    return (
+                        ResumeIdentity.from_response(url, response, segmented=segmented),
+                        response.headers.get("content-length"),
+                    )
+        except requests.RequestException:
+            pass
+        return None, None
+
     def _attempt_download(
         self,
         url: str,
@@ -343,12 +358,24 @@ class DownloadManager:
             return Outcome.FATAL
 
         if self._use_aria2(filepath):
+            identity, _ = self._probe_remote(url, segmented=True)
+            # The control file describes where the segments landed, not which ISO supplied them.
+            if identity is None or read_resume(filepath, url) != identity:
+                if not self._discard_partial(filepath):
+                    return Outcome.FATAL
+                remember_resume(filepath, identity)
             if own_progress:
                 progress = self._single_file_progress()
                 task_id = progress.add_task(filename, total=None)
                 progress.start()
             ok = download_with_aria2(
-                url, filepath, self.connections, progress, task_id, stop_event
+                url,
+                filepath,
+                self.connections,
+                progress,
+                task_id,
+                stop_event,
+                etag=identity.etag if identity is not None else None,
             )
             if own_progress and progress is not None:
                 progress.stop()
@@ -374,11 +401,49 @@ class DownloadManager:
             resume = False
 
         resume_pos = self.get_resume_position(filepath) if resume else 0
-        headers = {"Range": f"bytes={resume_pos}-"} if resume_pos > 0 else {}
+        identity = read_resume(filepath, url) if resume_pos else None
+        headers = {}
+        if identity is not None and not identity.segmented:
+            headers = {"Range": f"bytes={resume_pos}-", "If-Range": identity.etag}
+        else:
+            resume_pos = 0
 
         response = None
         try:
             response = self.session.get(url, headers=headers, stream=True, timeout=30)
+
+            expected_body_size: int | None = None
+            if resume_pos and response.status_code == 206:
+                if ResumeIdentity.from_response(url, response) == identity:
+                    expected_body_size = _resume_body_size(response.headers, resume_pos)
+                if expected_body_size is None:
+                    logger.warning("UNSAFE RESUME RESPONSE  %s  (restarting)", url)
+                    response.close()
+                    resume_pos = 0
+                    response = self.session.get(url, stream=True, timeout=30)
+
+            if resume_pos and response.status_code == 416 and identity is not None:
+                target = response.url or url
+                response.close()
+                current, length = self._probe_remote(url)
+                if (
+                    current == identity
+                    and identity.matches_target(target)
+                    and length == str(resume_pos)
+                    and filepath.stat().st_size == resume_pos
+                ):
+                    if not own_progress and task_id is not None and progress is not None:
+                        progress.update(task_id, total=resume_pos, completed=resume_pos)
+                    logger.info("ALREADY_COMPLETE  %s", filepath.name)
+                    return self._finish(filepath, url, verify, decompress, own_progress)
+                resume_pos = 0
+                response = self.session.get(url, stream=True, timeout=30)
+
+            if response.status_code != 206:
+                # A server honoring If-Range returns the full replacement as a 200.
+                resume_pos = 0
+            elif not resume_pos:
+                raise requests.RequestException("unexpected partial response to a full request")
 
             if response.status_code == 403:
                 try:
@@ -390,9 +455,10 @@ class DownloadManager:
                     progress = self._single_file_progress()
                     task_id = progress.add_task(filename, total=None)
                     progress.start()
-                ok = self._download_with_curl(
-                    url, filepath, resume_pos, progress, task_id, stop_event
-                )
+                # curl does not expose the response identity to this manager. Start from
+                # zero so it cannot append bytes to a partial from a different version.
+                resume_path(filepath).unlink(missing_ok=True)
+                ok = download_with_curl(url, filepath, progress, task_id, stop_event)
                 if own_progress and progress is not None:
                     progress.stop()
                 if not ok:
@@ -400,38 +466,6 @@ class DownloadManager:
                         return Outcome.STOPPED
                     return Outcome.RETRYABLE
                 return self._finish(filepath, url, verify, decompress, own_progress)
-
-            expected_body_size: int | None = None
-            if resume_pos > 0 and response.status_code == 206:
-                content_range = response.headers.get("content-range", "")
-                expected_body_size = _resume_body_size(response.headers, resume_pos)
-                if expected_body_size is None:
-                    logger.warning(
-                        "INVALID RESUME RANGE  %s  requested=%d returned=%s",
-                        url,
-                        resume_pos,
-                        content_range or "missing",
-                    )
-                    getattr(response, "close", lambda: None)()
-                    resume_pos = 0
-                    response = self.session.get(url, stream=True, timeout=30)
-
-            if resume_pos > 0 and response.status_code != 206:
-                if response.status_code == 416:
-                    try:
-                        head = self.session.head(url, timeout=30, allow_redirects=True)
-                        server_size = int(head.headers.get("content-length", 0))
-                    except Exception:
-                        server_size = 0
-                    if server_size > 0 and filepath.stat().st_size == server_size:
-                        getattr(response, "close", lambda: None)()
-                        if not own_progress and task_id is not None and progress is not None:
-                            progress.update(task_id, total=server_size, completed=server_size)
-                        logger.info("ALREADY_COMPLETE  %s", filepath.name)
-                        return self._finish(filepath, url, verify, decompress, own_progress)
-                getattr(response, "close", lambda: None)()
-                resume_pos = 0
-                response = self.session.get(url, stream=True, timeout=30)
 
             if _is_permanent(response.status_code):
                 # A 404 or a 410 will still be a 404 in two seconds' time.
@@ -441,6 +475,8 @@ class DownloadManager:
                 return Outcome.FATAL
 
             response.raise_for_status()
+            if response.status_code not in (200, 206):
+                raise requests.RequestException(f"unexpected download status {response.status_code}")
 
             total: int | None = None
             if "content-length" in response.headers:
@@ -458,7 +494,11 @@ class DownloadManager:
             stopped_early = False
             received = 0
             mode = "ab" if resume_pos > 0 else "wb"
+            if not resume_pos:
+                resume_path(filepath).unlink(missing_ok=True)
             with open(filepath, mode) as handle:
+                if not resume_pos:
+                    remember_resume(filepath, ResumeIdentity.from_response(url, response))
                 for chunk in response.iter_content(chunk_size=self.chunk_size):
                     if stop_event and stop_event.is_set():
                         stopped_early = True
@@ -485,7 +525,7 @@ class DownloadManager:
                 progress.stop()
 
             if stopped_early:
-                logger.info("STOPPED  %s  (partial, resumable)", filepath.name)
+                logger.info("STOPPED  %s  (partial kept)", filepath.name)
                 return Outcome.STOPPED
 
             return self._finish(filepath, url, verify, decompress, own_progress)
@@ -495,7 +535,7 @@ class DownloadManager:
         except Exception as exc:
             # A dropped connection, a timeout, a mirror hiccup: worth another attempt.
             if own_progress:
-                console.print(f"[red]Download failed:[/] {exc}")
+                console.print(f"[red]Download failed:[/] {redact_urls(str(exc))}")
             logger.error("FAILED  %s  -  %s", url, exc)
             return Outcome.RETRYABLE
         finally:
@@ -525,8 +565,6 @@ class DownloadManager:
                 )
                 return aria2_available()
             return False
-        if self.backend == "aria2":
-            return True
         return aria2_available()
 
     def _prompt_resume_partials(self, urls: list[str]) -> bool:

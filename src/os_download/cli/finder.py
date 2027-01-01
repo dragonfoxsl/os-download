@@ -1,6 +1,5 @@
 import argparse
 import json
-import logging
 import sys
 
 from rich import box as rich_box
@@ -12,9 +11,9 @@ from os_download import __version__
 from os_download.cli.common import positive_int
 from os_download.finders.base import has_iso_link, is_iso_url, url_kind
 from os_download.finders.registry import OS_CHOICES, MultiOSDownloadFinder
-from os_download.logging import setup_file_logger
+from os_download.logging import get_logger, setup_file_logger
 
-logger = logging.getLogger("os_finder")
+logger = get_logger("os_finder")
 console = Console()
 
 

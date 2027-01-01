@@ -1,4 +1,3 @@
-import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
@@ -22,9 +21,11 @@ from os_download.finders.rocky import RockyLinuxFinder
 from os_download.finders.truenas import TrueNASFinder
 from os_download.finders.ubuntu import UbuntuFinder
 from os_download.finders.windows import Windows11Finder
+from os_download.logging import get_logger
 
 console = Console()
-logger = logging.getLogger("os_finder")
+
+logger = get_logger("os_finder")
 
 OS_CHOICES = [
     "ubuntu",

@@ -1,5 +1,4 @@
 import argparse
-import logging
 import sys
 from pathlib import Path
 
@@ -10,9 +9,9 @@ from os_download.cli.common import positive_int
 from os_download.downloader.aria2 import aria2_available
 from os_download.downloader.manager import DownloadManager
 from os_download.downloader.paths import default_download_dir
-from os_download.logging import setup_file_logger
+from os_download.logging import get_logger, setup_file_logger
 
-logger = logging.getLogger("os_download")
+logger = get_logger("os_download")
 console = Console()
 
 

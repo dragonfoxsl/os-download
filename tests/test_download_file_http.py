@@ -5,6 +5,7 @@ downloader most likely to break, and they only exercise real HTTP semantics.
 """
 
 import hashlib
+import logging
 import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -13,9 +14,11 @@ from pathlib import Path
 import pytest
 
 from os_download.downloader.manager import DownloadManager
+from os_download.downloader.resume import ResumeIdentity, remember_resume
 from os_download.downloader.verification import VerifyReport, VerifyStatus
 
 PAYLOAD = bytes(range(256)) * 64  # 16 KiB, deterministic
+FIXTURE_ETAG = '"fixture"'
 SHA256SUMS = f"{hashlib.sha256(PAYLOAD).hexdigest()}  file.iso\n"
 
 
@@ -29,6 +32,12 @@ class RangeHandler(BaseHTTPRequestHandler):
 
     served = 0  # bytes of PAYLOAD written, so a test can tell a resume from a refetch
     forbidden_hits: dict[str, int] = {}
+    versioned_payload = PAYLOAD
+    etag = '"original"'
+    interrupt = False
+    ignore_if_range = False
+    forbid_range = False
+    if_ranges: list[str | None] = []
 
     def log_message(self, *args):
         return
@@ -83,6 +92,7 @@ class RangeHandler(BaseHTTPRequestHandler):
             else:
                 self.send_response(200)
                 self.send_header("content-length", str(len(PAYLOAD)))
+            self.send_header("ETag", FIXTURE_ETAG)
             self.end_headers()
             self._write(PAYLOAD)
             return
@@ -95,6 +105,33 @@ class RangeHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if self.path == "/versioned.iso":
+            cls = type(self)
+            body = cls.versioned_payload
+            range_header = self.headers.get("Range")
+            if range_header:
+                cls.if_ranges.append(self.headers.get("If-Range"))
+                if cls.forbid_range:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            resumable = range_header and (
+                cls.ignore_if_range or self.headers.get("If-Range") in (None, cls.etag)
+            )
+            if resumable:
+                start = int(range_header.removeprefix("bytes=").removesuffix("-"))
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+                body = body[start:]
+            else:
+                self.send_response(200)
+            self.send_header("ETag", cls.etag)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self._write(body[:4096] if cls.interrupt else body)
+            return
+
         if self.path != "/file.iso":
             self.send_response(404)
             self.send_header("content-length", "0")
@@ -104,6 +141,7 @@ class RangeHandler(BaseHTTPRequestHandler):
         range_header = self.headers.get("Range")
         if not range_header or self._ignores_range():
             self.send_response(200)
+            self.send_header("ETag", FIXTURE_ETAG)
             self.send_header("content-length", str(len(PAYLOAD)))
             self.end_headers()
             self._write(PAYLOAD)
@@ -119,6 +157,7 @@ class RangeHandler(BaseHTTPRequestHandler):
 
         body = PAYLOAD[start:]
         self.send_response(206)
+        self.send_header("ETag", FIXTURE_ETAG)
         self.send_header("content-length", str(len(body)))
         self.send_header("content-range", f"bytes {start}-{len(PAYLOAD) - 1}/{len(PAYLOAD)}")
         self.end_headers()
@@ -133,6 +172,7 @@ class RangeHandler(BaseHTTPRequestHandler):
             "/malformed-range.iso",
         )
         self.send_response(200 if self.path in known else 404)
+        self.send_header("ETag", FIXTURE_ETAG)
         self.send_header("content-length", str(len(PAYLOAD)))
         self.end_headers()
 
@@ -141,12 +181,25 @@ class RangeHandler(BaseHTTPRequestHandler):
 def server():
     RangeHandler.served = 0
     RangeHandler.forbidden_hits = {}
+    RangeHandler.versioned_payload = PAYLOAD
+    RangeHandler.etag = '"original"'
+    RangeHandler.interrupt = False
+    RangeHandler.ignore_if_range = False
+    RangeHandler.forbid_range = False
+    RangeHandler.if_ranges = []
     httpd = HTTPServer(("127.0.0.1", 0), RangeHandler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{httpd.server_port}"
     httpd.shutdown()
     httpd.server_close()
+
+
+def track_existing_file(manager: DownloadManager, url: str, path: Path, *, segmented=False):
+    with manager.session.head(url) as response:
+        identity = ResumeIdentity.from_response(url, response, segmented=segmented)
+    assert identity is not None
+    remember_resume(path, identity)
 
 
 def test_download_file_fetches_a_whole_file(tmp_path: Path, server: str):
@@ -161,6 +214,7 @@ def test_download_file_resumes_a_partial_file_without_refetching_it(tmp_path: Pa
     partial = tmp_path / "file.iso"
     partial.write_bytes(PAYLOAD[:4096])
 
+    track_existing_file(manager, f"{server}/file.iso", partial)
     assert manager.download_file(f"{server}/file.iso", resume=True, decompress=False)
     assert partial.read_bytes() == PAYLOAD
 
@@ -175,6 +229,7 @@ def test_download_file_restarts_when_server_returns_the_wrong_range(tmp_path: Pa
     partial = tmp_path / "bad-range.iso"
     partial.write_bytes(PAYLOAD[:4096])
 
+    track_existing_file(manager, f"{server}/bad-range.iso", partial)
     assert manager.download_file(f"{server}/bad-range.iso", resume=True, decompress=False)
     assert partial.read_bytes() == PAYLOAD
     assert RangeHandler.served == len(PAYLOAD) * 2
@@ -185,6 +240,7 @@ def test_download_file_restarts_when_content_range_is_malformed(tmp_path: Path, 
     partial = tmp_path / "malformed-range.iso"
     partial.write_bytes(PAYLOAD[:4096])
 
+    track_existing_file(manager, f"{server}/malformed-range.iso", partial)
     assert manager.download_file(f"{server}/malformed-range.iso", resume=True, decompress=False)
     assert partial.read_bytes() == PAYLOAD
     assert RangeHandler.served == len(PAYLOAD) * 2
@@ -210,6 +266,7 @@ def test_download_file_treats_a_416_on_a_complete_file_as_success(tmp_path: Path
     complete = tmp_path / "file.iso"
     complete.write_bytes(PAYLOAD)
 
+    track_existing_file(manager, f"{server}/file.iso", complete)
     assert manager.download_file(f"{server}/file.iso", resume=True, decompress=False)
     assert complete.read_bytes() == PAYLOAD
 
@@ -293,7 +350,7 @@ def test_download_file_refuses_to_overwrite_a_symlink(tmp_path: Path, server: st
     assert target.read_bytes() == b"keep me"
 
 
-def test_download_file_closes_a_permanent_error_response(tmp_path: Path):
+def test_download_file_closes_a_permanent_error_response(tmp_path: Path, monkeypatch):
     manager = DownloadManager(download_dir=str(tmp_path), backend="python", max_retries=1)
 
     class Response:
@@ -305,13 +362,13 @@ def test_download_file_closes_a_permanent_error_response(tmp_path: Path):
             self.closed = True
 
     response = Response()
-    manager.session.get = lambda *args, **kwargs: response
+    monkeypatch.setattr(manager.session, "get", lambda *args, **kwargs: response)
 
     assert not manager.download_file("https://example.test/missing.iso", verify=False)
     assert response.closed
 
 
-def test_download_file_closes_a_response_when_streaming_fails(tmp_path: Path):
+def test_download_file_closes_a_response_when_streaming_fails(tmp_path: Path, monkeypatch):
     manager = DownloadManager(download_dir=str(tmp_path), backend="python", max_retries=1)
 
     class Response:
@@ -329,7 +386,7 @@ def test_download_file_closes_a_response_when_streaming_fails(tmp_path: Path):
             self.closed = True
 
     response = Response()
-    manager.session.get = lambda *args, **kwargs: response
+    monkeypatch.setattr(manager.session, "get", lambda *args, **kwargs: response)
 
     assert not manager.download_file("https://example.test/image.iso", verify=False)
     assert response.closed
@@ -346,7 +403,91 @@ def test_aria2_backend_downloads_the_whole_file(tmp_path: Path, server: str):
 @pytest.mark.skipif(shutil.which("aria2c") is None, reason="aria2c is not installed")
 def test_aria2_backend_resumes_a_partial_download(tmp_path: Path, server: str):
     manager = DownloadManager(download_dir=str(tmp_path), backend="aria2", connections=4)
-    (tmp_path / "file.iso").write_bytes(PAYLOAD[:4096])
+    partial = tmp_path / "file.iso"
+    partial.write_bytes(PAYLOAD[:4096])
+    track_existing_file(manager, f"{server}/file.iso", partial, segmented=True)
 
     assert manager.download_file(f"{server}/file.iso", verify=False, decompress=False)
-    assert (tmp_path / "file.iso").read_bytes() == PAYLOAD
+    assert partial.read_bytes() == PAYLOAD
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_resume_is_conditional_on_the_original_etag(tmp_path: Path, server: str, changed: bool):
+    url = f"{server}/versioned.iso"
+    partial = tmp_path / "versioned.iso"
+    RangeHandler.interrupt = True
+    first = DownloadManager(
+        download_dir=str(tmp_path), backend="python", chunk_size=4096, max_retries=1
+    )
+    assert not first.download_file(url, decompress=False)
+    assert partial.read_bytes() == PAYLOAD[:4096]
+
+    RangeHandler.interrupt = False
+    # A new process may resume the transfer after an upstream release replaces the ISO.
+    if changed:
+        RangeHandler.etag = '"replacement"'
+        RangeHandler.versioned_payload = b"Z" * len(PAYLOAD)
+        RangeHandler.ignore_if_range = True
+
+    resumed = DownloadManager(download_dir=str(tmp_path), backend="python")
+    assert resumed.download_file(url, decompress=False)
+    assert partial.read_bytes() == RangeHandler.versioned_payload
+    assert RangeHandler.if_ranges == ['"original"']
+
+
+@pytest.mark.parametrize("existing_size", [4096, len(PAYLOAD)])
+def test_untracked_file_is_refetched_instead_of_trusting_its_size(
+    tmp_path: Path, server: str, existing_size: int
+):
+    path = tmp_path / "file.iso"
+    path.write_bytes(b"Z" * existing_size)
+    manager = DownloadManager(download_dir=str(tmp_path), backend="python")
+
+    assert manager.download_file(f"{server}/file.iso", decompress=False)
+    assert path.read_bytes() == PAYLOAD
+    assert RangeHandler.served == len(PAYLOAD)
+
+
+def test_download_logs_omit_url_credentials_and_tokens(tmp_path: Path, server: str, caplog):
+    manager = DownloadManager(download_dir=str(tmp_path), backend="python", max_retries=1)
+    url = server.replace("://", "://example-user:example-password@")
+    caplog.set_level(logging.DEBUG, logger="os_download")
+
+    assert not manager.download_file(f"{url}/missing.iso?token=example-token#example-fragment")
+
+    assert f"{server}/missing.iso" in caplog.text
+    for secret in ("example-user", "example-password", "example-token", "example-fragment"):
+        assert secret not in caplog.text
+
+
+def test_weak_etag_does_not_authorize_an_append(tmp_path: Path, server: str):
+    url = f"{server}/versioned.iso"
+    RangeHandler.etag = 'W/"original"'
+    RangeHandler.interrupt = True
+    manager = DownloadManager(
+        download_dir=str(tmp_path), backend="python", chunk_size=4096, max_retries=1
+    )
+    assert not manager.download_file(url, decompress=False)
+
+    RangeHandler.interrupt = False
+    RangeHandler.versioned_payload = b"Z" * len(PAYLOAD)
+    assert manager.download_file(url, decompress=False)
+    assert (tmp_path / "versioned.iso").read_bytes() == RangeHandler.versioned_payload
+    assert not RangeHandler.if_ranges
+
+
+@pytest.mark.skipif(shutil.which("curl") is None, reason="curl is not installed")
+def test_curl_fallback_restarts_a_rejected_conditional_resume(tmp_path: Path, server: str):
+    url = f"{server}/versioned.iso"
+    RangeHandler.interrupt = True
+    manager = DownloadManager(
+        download_dir=str(tmp_path), backend="python", chunk_size=4096, max_retries=1
+    )
+    assert not manager.download_file(url, decompress=False)
+
+    RangeHandler.interrupt = False
+    RangeHandler.forbid_range = True
+    RangeHandler.versioned_payload = b"Z" * len(PAYLOAD)
+    assert manager.download_file(url, decompress=False)
+    assert (tmp_path / "versioned.iso").read_bytes() == RangeHandler.versioned_payload
+    assert RangeHandler.if_ranges == ['"original"']
