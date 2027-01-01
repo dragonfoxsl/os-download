@@ -45,6 +45,12 @@ project does not configure a type checker. The Python dependency audit reported 
 existing advisories in the unchanged lockfile: PYSEC-2026-4320 for certifi and
 PYSEC-2026-4175, PYSEC-2026-4176, and PYSEC-2026-4177 for urllib3.
 
+The lockfile updates certifi to `2026.11.20` and urllib3 to `2.8.1`. The four advisories
+above are resolved, and `uv audit --locked` reported no known vulnerabilities or adverse
+project statuses across 18 packages. Fresh locked environments on Python 3.10, 3.11, and
+3.13 each passed 127 tests, Ruff, and both CLI smoke checks, with two tests skipped per
+interpreter because aria2c was unavailable. The wheel and source distribution built.
+
 ## Durable Notes
 
 - Follow `AGENTS.md`; keep user-facing setup and release instructions in `README.md`.
